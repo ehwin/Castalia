@@ -513,6 +513,7 @@ export function initProjectSchema(db: Database.Database) {
   try { db.exec(`ALTER TABLE memory ADD COLUMN project TEXT DEFAULT 'default'`); } catch (_e) { debugCatch('db:ddl', _e); /* already exists */ }
   try { db.exec(`ALTER TABLE facts ADD COLUMN project TEXT DEFAULT 'default'`); } catch (_e) { debugCatch('db:ddl', _e); /* already exists */ }
   try { db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_project ON memory(project, is_active)`); } catch (_e) { debugCatch('db:ddl', _e); }
+  try { db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_text_norm ON memory(project, LOWER(TRIM(text)))`); } catch (_e) { debugCatch('db:ddl', _e); }
   try { db.exec(`CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project, is_active)`); } catch (_e) { debugCatch('db:ddl', _e); }
 
   // v6.0: session_id column for session-level memory (reserved, no logic added yet)
@@ -612,7 +613,7 @@ export function initProjectSchema(db: Database.Database) {
 
   // v1.24: 词法通道（FTS5 trigram + 外部内容表 + 触发器）。
   // 现有三路（tags LIKE / 向量 KNN / text LIKE）对"精确短语"无能为力：
-  // 古籍原句、卦名、错误码、路径、端口都查不到 —— 这是用户笔记里记过的老问题。
+  // 专有名词原句、错误码、路径、端口都查不到 —— 这是用户笔记里记过的老问题。
   // 外部内容表 + 触发器让同步完全由 SQLite 负责，不需要在每个写路径上手插索引。
   try {
     const exists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_fts'").get();
@@ -632,6 +633,14 @@ export function initProjectSchema(db: Database.Database) {
       END`);
       // 建表后立刻用现有行回填（外部内容表的一次性 rebuild）
       db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+    } else {
+      try {
+        const ftsHas = db.prepare('SELECT 1 FROM memory_fts LIMIT 1').get();
+        if (!ftsHas) {
+          const memHas = db.prepare('SELECT 1 FROM memory LIMIT 1').get();
+          if (memHas) db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+        }
+      } catch { /* 旧库缺表结构时忽略 */ }
     }
   } catch (e: any) {
     // 无 FTS5 的构建：检索侧会自动回落到 LIKE，这里只记一次日志

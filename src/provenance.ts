@@ -91,12 +91,17 @@ export function normalizeEvidenceIds(ids: unknown): string[] {
 /**
  * evidence_key —— 幂等键。
  * 同一来源集合 + 同一派生种类 → 同一个键；与模型重新生成时的措辞无关。
+ * 例外：reflect_insight 会把正文作为 discriminator 折进键里 —— 同一批证据本就该产出多条洞察，
+ * 只按 kind+证据集算键会把第 2 条起当成重试吞掉（见 store.ts / evidenceKeyOf 注释）。
  */
-export function evidenceKeyOf(kind: string, evidenceIds: unknown): string | null {
+export function evidenceKeyOf(kind: string, evidenceIds: unknown, discriminator?: string | null): string | null {
   const ids = normalizeEvidenceIds(evidenceIds);
   if (!ids.length) return null;
+  // discriminator：同一批证据可以合法产出**多条**记录（如反思洞察），只用 kind+证据集
+  // 算键会把第 2 条起全部当成"重试"吞掉。传正文时，重试（同文）仍命中、不同内容各自成行。
+  const extra = discriminator && String(discriminator).trim() ? `\u0002${String(discriminator).trim()}` : '';
   const hash = createHash('sha256')
-    .update(`${kind}\u0000${ids.join('\u0001')}`)
+    .update(`${kind}\u0000${ids.join('\u0001')}${extra}`)
     .digest('hex');
   return `${kind}:${hash.slice(0, 24)}`;
 }

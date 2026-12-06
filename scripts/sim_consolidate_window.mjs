@@ -7,7 +7,7 @@
  *   ② 每轮候选对不再被下游裁掉（旧实现 48 → 6）
  *   ③ 游标确实推进且到表尾收敛
  *
- * 用法：node scripts/sim_consolidate_window.mjs [--bank <CASTALIA_BANKS>/hermes] [--project hermes] [--rounds 12]
+ * 用法：node scripts/sim_consolidate_window.mjs [--bank <BANK_DIR>] [--project hermes] [--rounds 12]
  * 只读：先把库 sqlite-backup 到临时目录，再在副本上跑。
  */
 import fs from 'node:fs';
@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
-const BANK = arg('--bank', '<CASTALIA_BANKS>/hermes');
+const BANK = arg('--bank', process.env.CASTALIA_BANK_ROOT ? `${process.env.CASTALIA_BANK_ROOT}/hermes` : 'memory-banks/hermes');
 const PROJ = arg('--project', 'hermes');
 const MAX_ROUNDS = Number(arg('--rounds', '12'));
 

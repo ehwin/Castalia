@@ -27,12 +27,12 @@ const check = (name, cond, extra = '') => {
   else { fail++; console.log(`  ❌ ${name}${extra ? '  → ' + String(extra).slice(0, 260) : ''}`); }
 };
 
-const src = `乾卦九五：飞龙在天，利见大人。`;
-const a = await saveMemory({ text: src + '（《周易》乾卦，九五爻辞，断语取"圣人作而万物睹"）', project: 'lex', memType: 'reference', category: '经典', tags: ['易经', '乾卦'], importance: 0.9 });
+const src = `文档索引：检索引擎按精确短语返回结果。`;
+const a = await saveMemory({ text: src + '（《工程手册》精确短语，用于验证 FTS 通道的覆盖率打分）', project: 'lex', memType: 'reference', category: '经典', tags: ['手册', '文档'], importance: 0.9 });
 const b = await saveMemory({ text: '构建失败：TS2345 Argument of type PROMPT_BUDGET is not assignable', project: 'lex', memType: 'project', category: 'debug', tags: ['构建'], importance: 0.6 });
 const c = await saveMemory({ text: '无关记录：今天天气不错，适合出门散步。', project: 'lex', memType: 'general', category: 'misc', tags: ['日常'], importance: 0.3 });
-const d = await saveMemory({ text: src + '（旧版已作废的重复条目）', project: 'lex', memType: 'general', category: 'misc', tags: ['易经'], importance: 0.4 });
-await saveMemory({ text: src + '（别的项目：不该被 lex 搜到）', project: 'obra', memType: 'general', category: 'misc', tags: ['易经'] });
+const d = await saveMemory({ text: src + '（旧版已作废的重复条目）', project: 'lex', memType: 'general', category: 'misc', tags: ['手册'], importance: 0.4 });
+await saveMemory({ text: src + '（别的项目：不该被 lex 搜到）', project: 'obra', memType: 'general', category: 'misc', tags: ['手册'] });
 
 const db = DatabaseManager.getInstance('lex', 'reference');
 console.log('\n== 索引存在性 ==');
@@ -45,28 +45,28 @@ const dbG = DatabaseManager.getInstance('lex', 'general');
 dbG.prepare("UPDATE memory SET status='superseded', is_active=0 WHERE id=?").run(d.id);
 
 console.log('\n== 精确短语（FTS 通道）==');
-const r1 = await searchMemory({ query: '飞龙在天', project: 'lex', topK: 5 });
+const r1 = await searchMemory({ query: '精确短语', project: 'lex', topK: 5 });
 check('4 字原文命中', r1.some(r => r.id === a.id), JSON.stringify(r1.map(r => [r.id.slice(0, 6), r.similarity])));
 check('命中的是 reference 库那条、相似度 ≥0.8', r1[0]?.id === a.id && r1[0].similarity >= 0.8, JSON.stringify(r1[0] && { id: r1[0].id, sim: r1[0].similarity, mt: r1[0].memType }));
-const r1b = await searchMemory({ query: '飞龙在天', project: 'lex', topK: 5, memType: 'general' });
+const r1b = await searchMemory({ query: '精确短语', project: 'lex', topK: 5, memType: 'general' });
 check('superseded 行被过滤（general 库只剩 c）', !r1b.some(r => r.id === d.id) && r1b.every(r => r.id !== a.id), JSON.stringify(r1b.map(r => r.id)));
 
 const r2 = await searchMemory({ query: 'PROMPT_BUDGET', project: 'lex', topK: 5 });
 check('错误码/标识符命中', r2[0]?.id === b.id, JSON.stringify(r2.map(r => [r.id.slice(0, 6), r.similarity])));
 
 console.log('\n== 短词回落 ==');
-const r3 = await searchMemory({ query: '飞龙', project: 'lex', topK: 5 });
+const r3 = await searchMemory({ query: '短语', project: 'lex', topK: 5 });
 check('2 字中文不走 FTS 但由 LIKE 兜住', r3.some(r => r.id === a.id), JSON.stringify(r3.map(r => [r.id.slice(0, 6), r.similarity])));
 
 console.log('\n== 项目隔离 ==');
-const r4 = await searchMemory({ query: '飞龙在天', project: 'obra', topK: 5 });
+const r4 = await searchMemory({ query: '精确短语', project: 'obra', topK: 5 });
 check('别的项目只能看到自己的那条', r4.length === 1 && r4[0].id !== a.id && r4[0].project === 'obra', JSON.stringify(r4.map(r => [r.id.slice(0, 6), r.project])));
 
 console.log('\n== 触发器跟随更新 ==');
-await updateMemory(a.id, { text: '坤卦六二：直方大，不习无不利。（已替换原文）' });
-const r5 = await searchMemory({ query: '飞龙在天', project: 'lex', topK: 5 });
+await updateMemory(a.id, { text: '文档索引：检索引擎按新规则返回结果。（已替换原文）' });
+const r5 = await searchMemory({ query: '精确短语', project: 'lex', topK: 5 });
 check('改正文后旧短语不再命中该行', !r5.some(r => r.id === a.id), JSON.stringify(r5.map(r => r.id.slice(0, 6))));
-const r6 = await searchMemory({ query: '不习无不利', project: 'lex', topK: 5 });
+const r6 = await searchMemory({ query: '按新规则返回', project: 'lex', topK: 5 });
 check('改正文后新短语立刻命中（FTS 增量同步）', r6.some(r => r.id === a.id), JSON.stringify(r6.map(r => r.id.slice(0, 6))));
 
 console.log('\n== 软删与硬删 ==');

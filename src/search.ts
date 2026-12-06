@@ -22,6 +22,26 @@ const WEIGHT_TIME        = parseFloat(process.env.WEIGHT_TIME || '0.35');       
 
 // 时间衰减半衰期(小时),默认 30 天
 const HALF_LIFE_HOURS = parseFloat(process.env.HALF_LIFE_HOURS || (30 * 24).toString());
+/** 融合方式:additive(旧行为) | mult(相关性 × 有界时间折扣) | hybrid(+时效平局加成) */
+const FUSION_MODE = (process.env.FUSION_MODE || 'additive').trim().toLowerCase();
+const FUSION_TIME_BONUS = (() => {
+  const v = parseFloat(process.env.FUSION_TIME_BONUS || '0.10');
+  return Number.isFinite(v) && v >= 0 ? v : 0.10;
+})();
+
+/**
+ * 角色隔离口径（与 Castalia-Anima 1.28 / castalia-merge 对齐）。
+ *
+ * 同一 project 下可能混住多个角色：检索应当返回「本角色自己的行 + 无主共享行
+ * (character_id 为 NULL 或空串)」，并挡掉同 project 下的其它角色，否则会串库。
+ * 设 CASTALIA_STRICT_CHAR=1 可退回严格模式：只返回本角色自己的行。
+ */
+const STRICT_CHAR = process.env.CASTALIA_STRICT_CHAR === '1';
+function charCond(alias = 'm') {
+  return STRICT_CHAR
+    ? `${alias}.character_id = ?`
+    : `(${alias}.character_id = ? OR ${alias}.character_id IS NULL OR ${alias}.character_id = '')`;
+}
 
 export interface SearchOptions {
   query: string;
@@ -154,7 +174,8 @@ function decayFor(row: any, hoursSinceCreated: number): number {
 /** 导出给回归/面板契约测试用：直接验「权重改了分数就变」这类性质，不被端到端相似度差异干扰。 */
 export function computeScore(similarity: number, row: any, derivedPenalty: number = 1): number {
   const consistency = Math.min(Math.max(similarity, 0), 0.85);
-  const hoursSinceCreated = (Date.now() - new Date(row.created_at).getTime()) / (1000 * 60 * 60);
+  let hoursSinceCreated = (Date.now() - new Date(row.created_at).getTime()) / (1000 * 60 * 60);
+  if (!Number.isFinite(hoursSinceCreated)) hoursSinceCreated = 0;
   const decay = decayFor(row, hoursSinceCreated);
 
   // 2026-10-28:原来 critical ×2.0、importance ×(0.5+imp)、访问次数 ×(1~1.5) 全乘在总分上,
@@ -163,8 +184,11 @@ export function computeScore(similarity: number, row: any, derivedPenalty: numbe
   const importanceMult = 0.85 + 0.3 * (row.importance || 0.5);
   const accessBoost = 1 + Math.min(0.08, Math.log2(1 + (row.accessed_count || 0)) * 0.02);
 
-  const rawScore = WEIGHT_CONSISTENCY * consistency
-                 + WEIGHT_TIME * decay;
+  const rawScore = FUSION_MODE === 'mult'
+    ? consistency * (1 - WEIGHT_TIME * (1 - decay))
+    : FUSION_MODE === 'hybrid'
+      ? consistency * (1 - WEIGHT_TIME * (1 - decay)) + FUSION_TIME_BONUS * decay
+      : WEIGHT_CONSISTENCY * consistency + WEIGHT_TIME * decay;
   // v1.27: 叙述型派生是导航层，不是证据；留在结果里但压一档，同等相关性下让证据先出
   const derivedMult = row.derived ? derivedPenalty : 1;
   return Math.round(rawScore * importanceMult * tierBoost * accessBoost * derivedMult * 1000) / 1000;
@@ -238,7 +262,7 @@ async function searchInDb(db: Database.Database, options: SearchOptions): Promis
     try {
       const queryVector = await embed(options.query, options.project);
       const floatQuery = new Float32Array(queryVector);
-      vectorResults = vectorKnnSearch(db, options, floatQuery, existingIds, topK, minScore);
+      vectorResults = vectorKnnSearch(db, options, floatQuery, new Set(), topK, minScore);
       vecOk = true;
     } catch {
       vecOk = false;
@@ -255,7 +279,7 @@ async function searchInDb(db: Database.Database, options: SearchOptions): Promis
     }
   } else {
     // 纯本地模式:标签结果不足时直接文本回退
-    vectorResults = textFallbackSearch(db, options, existingIds, topK, minScore);
+    vectorResults = textFallbackSearch(db, options, new Set(), topK, minScore);
   }
 
   // 合并 + 去重 + 排序
@@ -350,15 +374,26 @@ function idfWeights(db: any, terms: string[], options: SearchOptions): number[] 
   const dfSql = `SELECT COUNT(*) c FROM memory m WHERE m.is_active = 1 AND m.project = ?`
     + ` AND COALESCE(m.status, '') <> 'superseded'`
     + (options.memType ? ' AND m.mem_type = ?' : '')
-    + (options.characterId ? ' AND m.character_id = ?' : '');
+    + (options.characterId ? ' AND ' + charCond() : '');
   const dfBase: any[] = [project, ...(options.memType ? [String(options.memType)] : []), ...(options.characterId ? [options.characterId] : [])];
+  const likeCols = terms.map((_, i) => `SUM(CASE WHEN m.text LIKE ? THEN 1 ELSE 0 END) AS d${i}`).join(', ');
   let corpusN = 1;
-  try { corpusN = Number((db.prepare(dfSql).get(...dfBase) as any)?.c) || 1; } catch { corpusN = 1; }
-  return terms.map((t) => {
-    let df = 0;
-    try { df = Number((db.prepare(`${dfSql} AND m.text LIKE ?`).get(...dfBase, `%${t}%`) as any)?.c) || 0; } catch { df = 0; }
-    return Math.log(1 + corpusN / (1 + df));
-  });
+  let dfs = terms.map(() => 0);
+  try {
+    const row = db.prepare(`SELECT COUNT(*) c${likeCols ? ', ' + likeCols : ''} FROM memory m WHERE m.is_active = 1 AND m.project = ?`
+      + ` AND COALESCE(m.status, '') <> 'superseded'`
+      + (options.memType ? ' AND m.mem_type = ?' : '')
+      + (options.characterId ? ' AND ' + charCond() : ''))
+      .get(...terms.map(t => `%${t}%`), ...dfBase) as any;
+    corpusN = Number(row?.c) || 1;
+    dfs = terms.map((_, i) => Number(row?.[`d${i}`] || 0));
+  } catch {
+    try { corpusN = Number((db.prepare(dfSql).get(...dfBase) as any)?.c) || 1; } catch { corpusN = 1; }
+    dfs = terms.map((t) => {
+      try { return Number((db.prepare(`${dfSql} AND m.text LIKE ?`).get(...dfBase, `%${t}%`) as any)?.c) || 0; } catch { return 0; }
+    });
+  }
+  return terms.map((_, i) => Math.log(1 + corpusN / (1 + dfs[i])));
 }
 
 /**
@@ -405,7 +440,7 @@ function tagSearch(db: any, options: SearchOptions): SearchResult[] {
   if (options.type) { conditions.push('m.type = ?'); params.push(options.type); }
   if (options.memType) { conditions.push('m.mem_type = ?'); params.push(options.memType); }
   if (options.category) { conditions.push('m.category = ?'); params.push(options.category); }
-  if (options.characterId) { conditions.push('m.character_id = ?'); params.push(options.characterId); }
+  if (options.characterId) { conditions.push(charCond()); params.push(options.characterId); }
   if (options.subject) { conditions.push('m.subject = ?'); params.push(options.subject); }
 
   const rows = db.prepare(`
@@ -447,7 +482,7 @@ function tagSearch(db: any, options: SearchOptions): SearchResult[] {
 /**
  * v1.24 词法通道：FTS5(trigram) + BM25。
  * 与 tags LIKE / 向量 KNN / text LIKE 并列的第四路，专治"精确短语"：
- * 古籍原句、卦名爻辞、错误码、文件路径、端口号、函数名。
+ * 专有名词原句、错误码、文件路径、端口号、函数名。
  * 相似度由 BM25 排名折算（不是原始 bm25 值 —— 它随查询长度剧烈变化），
  * 再走同一个 computeScore，保证时间衰减/重要性/层级的语义与其它通道一致。
  */
@@ -459,8 +494,18 @@ function lexicalSearch(
   // 就 `return []`,于是 "Kernel-Power 105 掉电" 这种混着技术串+二字词的常用查询,
   // FTS 通道整条失效(实测:精确短语/错误码正是它最该负责的场景)。
   // 多个词之间用 OR 而非 AND:BM25 天然奖励命中词更多/更稀有的行,AND 只会把召回砍掉。
-  const terms = String(options.query || '').split(/\s+/).map(t => t.trim())
-    .filter(t => t.length >= 3).slice(0, 12);
+  const segs = String(options.query || '')
+    .split(/[\s,，。！？、；：""''（）()\[\]【】\-\/\\|]+/)
+    .map(t => t.trim()).filter(Boolean);
+  const termSet = new Set<string>();
+  for (const seg of segs) {
+    if (/[\u4e00-\u9fff]/.test(seg)) {
+      if (seg.length >= 3) for (let i = 0; i + 3 <= seg.length; i++) termSet.add(seg.slice(i, i + 3));
+    } else if (seg.length >= 3) {
+      termSet.add(seg);
+    }
+  }
+  const terms: string[] = [...termSet].slice(0, 12);
   if (terms.length === 0) return [];
   const match = terms.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ');
   const where: string[] = ['memory_fts MATCH ?', 'm.is_active = 1', "COALESCE(m.status,'') <> 'superseded'"];
@@ -469,6 +514,8 @@ function lexicalSearch(
   const params: any[] = [match];
   if (options.project) { where.push('m.project = ?'); params.push(options.project); }
   if (options.category) { where.push('m.category = ?'); params.push(options.category); }
+  // 角色隔离：FTS 通道此前完全没有角色过滤，同 project 下混住多角色时会串库。
+  if (options.characterId) { where.push(charCond()); params.push(options.characterId); }
   let rows: any[] = [];
   try {
     rows = db.prepare(`
@@ -552,7 +599,7 @@ function vectorKnnSearch(db: any, options: SearchOptions, floatQuery: Float32Arr
   if (options.type) { conditions.push('m.type = ?'); params.push(options.type); }
   if (options.memType) { conditions.push('m.mem_type = ?'); params.push(options.memType); }
   if (options.category) { conditions.push('m.category = ?'); params.push(options.category); }
-  if (options.characterId) { conditions.push('m.character_id = ?'); params.push(options.characterId); }
+  if (options.characterId) { conditions.push(charCond()); params.push(options.characterId); }
 
   const rows = db.prepare(`
     SELECT m.id, m.text, m.project, m.type, m.mem_type, m.category, m.subcategory, m.tags,
@@ -605,7 +652,7 @@ function textFallbackSearch(
   if (options.memType) { conds.push('m.mem_type = ?'); params.push(options.memType); }
   if (options.type) { conds.push('m.type = ?'); params.push(options.type); }
   if (options.category) { conds.push('m.category = ?'); params.push(options.category); }
-  if (options.characterId) { conds.push('m.character_id = ?'); params.push(options.characterId); }
+  if (options.characterId) { conds.push(charCond()); params.push(options.characterId); }
   if (options.subject) { conds.push('m.subject = ?'); params.push(options.subject); }
 
   // 2026-10-28:IDF 加权 —— 「母亲」「黑潮」这类罕见词比「自己」「记得」这种高频 bigram 有信息量,

@@ -27,7 +27,11 @@ export async function saveMemory(params) {
     const derived = params.derived === true || isDerivedSource(params.source);
     const generatedBy = params.generatedBy ?? (derived ? (params.source ?? null) : null);
     const evidenceIds = normalizeEvidenceIds(params.evidenceIds);
-    const evidenceKey = params.evidenceKey ?? (derived ? evidenceKeyOf(generatedBy || 'derived', evidenceIds) : null);
+    // 反思洞察是"一组独立断言"：同一批证据本来就该产出多条。摘要仍按 kind+证据集做幂等，
+    // 洞察把正文折进键里（同文重试命中、不同洞察各自成行），否则第 2 条起会被当成重试吞掉。
+    const evidenceKey = params.evidenceKey ?? (derived
+        ? evidenceKeyOf(generatedBy || 'derived', evidenceIds, params.source === 'reflect_insight' ? params.text : null)
+        : null);
     // v1.27-B: 派生叙述仍然可检索（降权而非隐藏），所以照常向量化；
     // 只有调用方显式 skipEmbed（digest 暂存）才不嵌。
     const skipEmbed = params.skipEmbed === true;
@@ -103,8 +107,17 @@ export async function saveMemory(params) {
         const targetNorm = norm(text);
         for (const mt of listMemTypeDirs(project)) {
             const d = DatabaseManager.getInstance(project, mt);
-            const rows = d.prepare('SELECT * FROM memory WHERE is_active = 1 AND project = ?').all(project);
-            const hit = rows.find((r) => norm(r.text) === targetNorm);
+            let hit = null;
+            try {
+                hit = d.prepare("SELECT * FROM memory WHERE is_active = 1 AND project = ? AND LOWER(TRIM(text)) = ? LIMIT 1").get(project, targetNorm);
+            }
+            catch {
+                hit = null;
+            }
+            if (!hit) {
+                const rows = d.prepare('SELECT * FROM memory WHERE is_active = 1 AND project = ? ORDER BY created_at DESC LIMIT 300').all(project);
+                hit = rows.find((r) => norm(r.text) === targetNorm) || null;
+            }
             if (hit) {
                 d.prepare('UPDATE memory SET reference_count = reference_count + 1 WHERE id = ?').run(hit.id);
                 return recordOf(hit);
@@ -153,10 +166,25 @@ export async function saveMemory(params) {
     };
     const mergeInto = (row) => {
         const keepLonger = String(text || '').trim().length > String(row.text || '').trim().length;
-        if (keepLonger)
-            db.prepare('UPDATE memory SET text = ?, updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(text, now, row.id);
-        else
-            db.prepare('UPDATE memory SET updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(now, row.id);
+        const unionEvidence = [...new Set([...parseEvidenceIds(row.evidence_ids), ...evidenceIds])];
+        const unionTags = [...new Set([...parseTagsSafe(row.tags), ...normalizeTagsForWrite(params.tags)])];
+        const keepImportance = Math.max(Number(row.importance ?? 0.5) || 0.5, Number(params.importance ?? 0.5) || 0.5);
+        const sql = `UPDATE memory SET
+      ${keepLonger ? 'text = ?, ' : ''}updated_at = ?, reference_count = reference_count + 1,
+      evidence_ids = ?, tags = ?, importance = ?, base_importance = MAX(COALESCE(base_importance, importance), ?)
+      WHERE id = ?`;
+        const args = keepLonger
+            ? [text, now, serializeEvidenceIds(unionEvidence), serializeTags(unionTags), keepImportance, keepImportance, row.id]
+            : [now, serializeEvidenceIds(unionEvidence), serializeTags(unionTags), keepImportance, keepImportance, row.id];
+        try {
+            db.prepare(sql).run(...args);
+        }
+        catch {
+            if (keepLonger)
+                db.prepare('UPDATE memory SET text = ?, updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(text, now, row.id);
+            else
+                db.prepare('UPDATE memory SET updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(now, row.id);
+        }
         if (keepLonger)
             refreshVector(row.rowid);
         return recordOf(db.prepare('SELECT * FROM memory WHERE id = ?').get(row.id));
@@ -170,12 +198,30 @@ export async function saveMemory(params) {
     // 同一段对话被反复摘要时措辞会变，向量距离常常超过 0.05，近重复检测拦不住；
     // 证据 id 重叠才是"同一件事"的硬信号。同一天内、派生行、共享 ≥1 个证据且
     // 重叠 ≥50%（按较小集合算）时，合并到先写的那条。
+    // 2026-11-11 修复(回归 regression_provenance_isolation 红):必须**同 source** 才合并。
+    // 旧实现不比较来源，同一轮反思的 summary 与 insights 证据集完全一样，于是每条洞察都被
+    // 并进摘要行（实测 actions 回报 2 条洞察、库里 0 行）——v1.27「派生叙述各自可溯源」被打破，
+    // 且 mergeInto 按"谁更长"决定是否用洞察正文覆盖摘要，正文也会串。
     if (derived && evidenceIds.length) {
         try {
             const since = new Date(Date.parse(now) - 24 * 60 * 60 * 1000).toISOString();
-            const rows = db.prepare('SELECT id, text, evidence_ids, rowid FROM memory WHERE is_active = 1 AND project = ? AND derived = 1 AND evidence_ids IS NOT NULL AND created_at >= ? LIMIT 200').all(project, since);
+            const rows = db.prepare("SELECT id, text, evidence_ids, rowid, COALESCE(source, '') AS src FROM memory WHERE is_active = 1 AND project = ? AND derived = 1 AND evidence_ids IS NOT NULL AND created_at >= ? LIMIT 200").all(project, since);
+            const mySource = String(params.source ?? '');
             const mine = new Set(evidenceIds);
+            // 洞察是一条条独立断言：同批两条洞察共享同一证据集，若按证据直接合并会互相吞掉。
+            // 所以洞察只在措辞几乎相同时合并（重复反思的同一句），摘要仍按证据集合并。
+            const normText = (s) => String(s || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
             for (const row of rows) {
+                if (String(row.src ?? '') !== mySource)
+                    continue; // summary 不吞 insight，反之亦然
+                if (mySource === 'reflect_insight') {
+                    const a = normText(text);
+                    const b = normText(row.text);
+                    const minLen = Math.min(a.length, b.length);
+                    const near = a === b || (minLen > 8 && (a.includes(b) || b.includes(a)));
+                    if (!near)
+                        continue;
+                }
                 const theirs = new Set(parseEvidenceIds(row.evidence_ids));
                 let shared = 0;
                 for (const id of theirs)
@@ -337,10 +383,70 @@ export async function updateMemory(id, updates) {
                 newDb.prepare('DELETE FROM vec_memory WHERE rowid = ?').run(oldTarget.rowid);
         }
         catch { /* 目标库无 vec 表时忽略 */ }
-        newDb.prepare(`
-      INSERT OR REPLACE INTO memory (id, text, project, session_id, type, mem_type, category, subcategory, tags, importance, base_importance, character_id, source, subject, tier, expires_at, is_active, created_at, updated_at, last_accessed_at, accessed_count, reference_count, locked, metadata, title, status, score_confidence, score_impact, score_priority, score_urgency, identity_locked, parent_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, text, proj, existing.session_id, updates.type !== undefined ? updates.type : existing.type, newMt, updates.category !== undefined ? updates.category : existing.category, updates.subcategory !== undefined ? updates.subcategory : existing.subcategory, tags, updates.importance !== undefined ? updates.importance : existing.importance, updates.importance !== undefined ? updates.importance : (existing.base_importance ?? existing.importance), updates.characterId !== undefined ? updates.characterId : existing.character_id, updates.source !== undefined ? updates.source : existing.source, updates.subject !== undefined ? updates.subject : existing.subject, updates.tier !== undefined ? updates.tier : existing.tier, existing.expires_at ?? null, existing.created_at, now, now, existing.accessed_count, existing.reference_count ?? 0, existing.locked ?? 0, updates.metadata !== undefined ? updates.metadata : (existing.metadata ?? null), updates.title !== undefined ? updates.title : (existing.title ?? null), updates.status !== undefined ? updates.status : (existing.status ?? null), updates.scoreConfidence !== undefined ? updates.scoreConfidence : (existing.score_confidence ?? null), updates.scoreImpact !== undefined ? updates.scoreImpact : (existing.score_impact ?? null), updates.scorePriority !== undefined ? updates.scorePriority : (existing.score_priority ?? null), updates.scoreUrgency !== undefined ? updates.scoreUrgency : (existing.score_urgency ?? null), updates.identityLocked !== undefined ? (updates.identityLocked ? 1 : 0) : (existing.identity_locked ?? 0), existing.parent_id ?? null);
+        // 2026-11-11 修复:旧实现写死 33 列,搬家把 derived / generated_by / evidence_ids / evidence_key /
+        // merged_* / pinned / valid_at / expired_at / reference_time 以及情感列全丢掉(实测 derived 1→0),
+        // 于是派生叙述回来就变成"证据",血缘与双时态也一起没了。改为按**目标库实际列**取交集复制。
+        const targetCols = new Set(newDb.prepare('PRAGMA table_info(memory)').all().map((c) => c.name));
+        const carry = {
+            id,
+            text,
+            project: proj,
+            session_id: existing.session_id ?? null,
+            type: updates.type !== undefined ? updates.type : existing.type,
+            mem_type: newMt,
+            category: updates.category !== undefined ? updates.category : existing.category,
+            subcategory: updates.subcategory !== undefined ? updates.subcategory : existing.subcategory,
+            tags,
+            importance: updates.importance !== undefined ? updates.importance : existing.importance,
+            base_importance: updates.importance !== undefined ? updates.importance : (existing.base_importance ?? existing.importance),
+            character_id: updates.characterId !== undefined ? updates.characterId : existing.character_id,
+            source: updates.source !== undefined ? updates.source : existing.source,
+            subject: updates.subject !== undefined ? updates.subject : existing.subject,
+            tier: updates.tier !== undefined ? updates.tier : existing.tier,
+            expires_at: existing.expires_at ?? null,
+            is_active: 1,
+            created_at: existing.created_at,
+            updated_at: now,
+            last_accessed_at: now,
+            accessed_count: existing.accessed_count ?? 0,
+            reference_count: existing.reference_count ?? 0,
+            locked: existing.locked ?? 0,
+            metadata: updates.metadata !== undefined ? updates.metadata : (existing.metadata ?? null),
+            title: updates.title !== undefined ? updates.title : (existing.title ?? null),
+            status: updates.status !== undefined ? updates.status : (existing.status ?? null),
+            score_confidence: updates.scoreConfidence !== undefined ? updates.scoreConfidence : (existing.score_confidence ?? null),
+            score_impact: updates.scoreImpact !== undefined ? updates.scoreImpact : (existing.score_impact ?? null),
+            score_priority: updates.scorePriority !== undefined ? updates.scorePriority : (existing.score_priority ?? null),
+            score_urgency: updates.scoreUrgency !== undefined ? updates.scoreUrgency : (existing.score_urgency ?? null),
+            identity_locked: updates.identityLocked !== undefined ? (updates.identityLocked ? 1 : 0) : (existing.identity_locked ?? 0),
+            parent_id: existing.parent_id ?? null,
+            // v1.27 来源分界 + 双时态 + 合并血缘:搬家必须原样带走
+            derived: existing.derived ?? 0,
+            generated_by: existing.generated_by ?? null,
+            evidence_ids: existing.evidence_ids ?? null,
+            evidence_key: existing.evidence_key ?? null,
+            merged_from: existing.merged_from ?? null,
+            merged_quotes: existing.merged_quotes ?? null,
+            merged_into: existing.merged_into ?? null,
+            pinned: existing.pinned ?? 0,
+            embed_fail_count: existing.embed_fail_count ?? 0,
+            valid_at: existing.valid_at ?? null,
+            expired_at: existing.expired_at ?? null,
+            reference_time: existing.reference_time ?? null,
+            // 情感列(Anima 库/本机 hermes 库有):std 引擎不解释,但搬家不能擅自抹掉
+            agent_mood: existing.agent_mood ?? null,
+            agent_desire: existing.agent_desire ?? null,
+            vad_valence: existing.vad_valence ?? null,
+            vad_arousal: existing.vad_arousal ?? null,
+            vad_dominance: existing.vad_dominance ?? null,
+            tsundere_level: existing.tsundere_level ?? null,
+            emotional_impact: existing.emotional_impact ?? null,
+            affect_status: existing.affect_status ?? null,
+            affect_analyzed_at: existing.affect_analyzed_at ?? null,
+            affect_source: existing.affect_source ?? null,
+        };
+        const cols = Object.keys(carry).filter(c => targetCols.has(c));
+        newDb.prepare(`INSERT OR REPLACE INTO memory (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map(c => carry[c]));
         // 向量一并搬移(若有)：写在目标行的新 rowid 上
         try {
             if (srcVec) {
@@ -788,7 +894,7 @@ sourceRef) {
                 updated++;
             }
             else {
-                insertStmt.run(generateId(), f.subject, f.predicate, f.object, proj, f.confidence, resolvedSourceId, characterId, now, now, f.evidence ?? null, f.validFrom ?? null, f.validTo ?? null, resolvedSource, resolvedMemType, resolvedEvidenceIds);
+                insertStmt.run(generateId(), f.subject, f.predicate, f.object, proj, f.confidence, resolvedSourceId, characterId, now, now, f.evidence ?? null, f.validFrom ?? now, f.validTo ?? null, resolvedSource, resolvedMemType, resolvedEvidenceIds);
                 inserted++;
             }
         }

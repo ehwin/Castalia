@@ -10,7 +10,9 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import { summarizeForIndex } from '../dist/memType.js';
 
-const ROOT = 'D:/AI/castalia/memory-banks/hermes/hermes';
+const ROOT = process.env.CASTALIA_BANK_ROOT
+  ? `${process.env.CASTALIA_BANK_ROOT}/hermes/hermes`
+  : 'memory-banks/hermes/hermes';
 const MTS = ['user', 'feedback', 'project', 'reference', 'general'];
 const rows = [];
 for (const mt of MTS) {

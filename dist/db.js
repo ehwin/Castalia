@@ -584,6 +584,12 @@ export function initProjectSchema(db) {
         debugCatch('db:ddl', _e);
     }
     try {
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_text_norm ON memory(project, LOWER(TRIM(text)))`);
+    }
+    catch (_e) {
+        debugCatch('db:ddl', _e);
+    }
+    try {
         db.exec(`CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project, is_active)`);
     }
     catch (_e) {
@@ -904,7 +910,7 @@ export function initProjectSchema(db) {
     }
     // v1.24: 词法通道（FTS5 trigram + 外部内容表 + 触发器）。
     // 现有三路（tags LIKE / 向量 KNN / text LIKE）对"精确短语"无能为力：
-    // 古籍原句、卦名、错误码、路径、端口都查不到 —— 这是用户笔记里记过的老问题。
+    // 专有名词原句、错误码、路径、端口都查不到 —— 这是用户笔记里记过的老问题。
     // 外部内容表 + 触发器让同步完全由 SQLite 负责，不需要在每个写路径上手插索引。
     try {
         const exists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_fts'").get();
@@ -924,6 +930,17 @@ export function initProjectSchema(db) {
       END`);
             // 建表后立刻用现有行回填（外部内容表的一次性 rebuild）
             db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+        }
+        else {
+            try {
+                const ftsHas = db.prepare('SELECT 1 FROM memory_fts LIMIT 1').get();
+                if (!ftsHas) {
+                    const memHas = db.prepare('SELECT 1 FROM memory LIMIT 1').get();
+                    if (memHas)
+                        db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+                }
+            }
+            catch { /* 旧库缺表结构时忽略 */ }
         }
     }
     catch (e) {

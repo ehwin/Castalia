@@ -64,7 +64,9 @@ check('算术对照：相似度 0 + 刚写入 = 0.35 分（门槛 0.15 的 2.3 �
 
 console.log('\n== 2. FTS 通道：similarity 是覆盖率，不是名次 ==');
 await saveMemory({ text: 'Kubernetes 集群 3318 端口 桥接进程 需要重启', project: 'sf', memType: 'project', category: 'debug', importance: 0.6 });
-const fts = await searchMemory({ query: 'Kubernetes 3318 完全不存在的词', project: 'sf', profile: 'balanced', topK: 5 });
+// 中文片段在词法通道里会被切成 trigram（"完全不存在"→完全不存在/全不存在/不存在的/存在的词），
+// 分母因此不是"3 个词"。这里用长度 ≥3 的 ASCII 生词当未命中项，保持"命中 2 / 共 3"的原意。
+const fts = await searchMemory({ query: 'Kubernetes 3318 missingtokenxyz', project: 'sf', profile: 'balanced', topK: 5 });
 const hit = fts.find(r => r.text.includes('Kubernetes'));
 check('FTS 命中行仍在结果里', !!hit, JSON.stringify(fts.map(r => r.similarity)));
 check('覆盖率约 2/3（命中 2 个词），不是 0.88 的名次分',

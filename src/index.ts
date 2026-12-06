@@ -9,6 +9,7 @@
  */
 // ⚠️ 必须第一个 import:加载 config.json 覆盖环境变量(嵌入/反思配置)
 import './configLoader.js';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -30,6 +31,7 @@ import { parseTagsSafe } from './tags.js';
 import { packContext, deriveCaps, type PackSection } from './contextPack.js';
 import { ingestEvents, searchEvents, eventStats } from './events.js';
 import { adjudicateInjection, gateModeFromEnv } from './injectGate.js';
+import { domainOf, loadDomains } from './domains.js';
 
 /** memory_context 的总字符预算（v1.24：从"盲切"改成按段配额装箱；超预算按优先级整条裁） */
 const PROMPT_BUDGET = Number(process.env.MEMORY_CONTEXT_BUDGET || 24000);
@@ -149,6 +151,9 @@ register(
       const r = args.projects && args.projects.length > 0
         ? await searchMemoryAcross({ ...base, projects: args.projects })
         : await searchMemory({ ...base, profile: 'balanced', project: args.project });
+      const memoryRoot = currentMemDir();
+      const domainRegistry = loadDomains(memoryRoot);
+      const memoryInstance = path.basename(path.resolve(memoryRoot));
       // v1.28: 对级裁决（默认 off）。shadow 只回决策、不改结果；on 只留 label=A。
       let rows = r;
       let gateInfo: any = undefined;
@@ -178,6 +183,7 @@ register(
         count: rows.length,
         results: rows.map(m => ({
           project: m.project,
+          memoryDomain: domainOf(domainRegistry, memoryInstance, m.project),
           id: m.id,
           text: m.text.length > 200 ? m.text.substring(0, 200) + '…' : m.text,
           truncated: m.text.length > 200,
@@ -859,6 +865,8 @@ register(
         op: 'get',
         result: {
           id: row.id,
+          project: proj,
+          memoryDomain: domainOf(loadDomains(currentMemDir()), path.basename(path.resolve(currentMemDir())), proj),
           text: row.text,
           truncated: false,
           type: row.type,

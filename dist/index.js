@@ -9,13 +9,14 @@
  */
 // ⚠️ 必须第一个 import:加载 config.json 覆盖环境变量(嵌入/反思配置)
 import './configLoader.js';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { searchMemory, searchFacts, getRecentMemories, searchMemoryAcross } from './search.js';
 import { saveMemory, forgetMemory, updateMemory, saveConversationTurn, cleanupExpiredMemories, batchEmbedPending, markColdMemories } from './store.js';
 import { consolidate } from './consolidate.js';
-import { DatabaseManager, listProjectNames, listAllProjects, safeFilePart, sweepExpiredSessionMemories } from './db.js';
+import { DatabaseManager, listProjectNames, listAllProjects, safeFilePart, currentMemDir, sweepExpiredSessionMemories } from './db.js';
 import { runDigest, getRecentConversations, maybeDigest } from './digest.js';
 import { flushAllBuffers } from './buffer.js';
 import { reflect, getAllMemories, getMemoryGraph, REFLECT_SYSTEM_PROMPT, getUnanalyzedConversations } from './reflect.js';
@@ -29,6 +30,7 @@ import { parseTagsSafe } from './tags.js';
 import { packContext, deriveCaps } from './contextPack.js';
 import { ingestEvents, searchEvents, eventStats } from './events.js';
 import { adjudicateInjection, gateModeFromEnv } from './injectGate.js';
+import { domainOf, loadDomains } from './domains.js';
 /** memory_context 的总字符预算（v1.24：从"盲切"改成按段配额装箱；超预算按优先级整条裁） */
 const PROMPT_BUDGET = Number(process.env.MEMORY_CONTEXT_BUDGET || 24000);
 console.log = console.error;
@@ -148,6 +150,9 @@ register('memory_search', 'agent', 'Search past memories using tag-first then ve
         const r = args.projects && args.projects.length > 0
             ? await searchMemoryAcross({ ...base, projects: args.projects })
             : await searchMemory({ ...base, profile: 'balanced', project: args.project });
+        const memoryRoot = currentMemDir();
+        const domainRegistry = loadDomains(memoryRoot);
+        const memoryInstance = path.basename(path.resolve(memoryRoot));
         // v1.28: 对级裁决（默认 off）。shadow 只回决策、不改结果；on 只留 label=A。
         let rows = r;
         let gateInfo = undefined;
@@ -177,6 +182,7 @@ register('memory_search', 'agent', 'Search past memories using tag-first then ve
             count: rows.length,
             results: rows.map(m => ({
                 project: m.project,
+                memoryDomain: domainOf(domainRegistry, memoryInstance, m.project),
                 id: m.id,
                 text: m.text.length > 200 ? m.text.substring(0, 200) + '…' : m.text,
                 truncated: m.text.length > 200,
@@ -825,6 +831,8 @@ register('memory_get', 'agent', 'Get one memory by ID with full text. Use to exp
             op: 'get',
             result: {
                 id: row.id,
+                project: proj,
+                memoryDomain: domainOf(loadDomains(currentMemDir()), path.basename(path.resolve(currentMemDir())), proj),
                 text: row.text,
                 truncated: false,
                 type: row.type,

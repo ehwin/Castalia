@@ -3,6 +3,12 @@
 > 本文件记录每次功能/架构变更,供 AIRI 主系统(`主系统`)吸收改进时快速对账。
 > 格式:Keep a Changelog 简化版(Added / Changed / Fixed / Removed)。
 
+**English summary.** This file records every functional and architectural change,
+kept for downstream systems that absorb improvements from this repo. It follows a
+simplified Keep a Changelog format (Added / Changed / Fixed / Removed). Entries are
+written in Chinese; the version number, dates and module names are the stable keys
+to search on. See [README.md](README.md) for the English overview.
+
 ## [v1.27.0] — 2026-10-31 证据 / 派生叙述分界 + 崩溃安全的处理游标与 claim
 
 > 来源：`psyche-memory-self-cycle-audit-2026-10-30` 与 `psyche-full-chain-upgrade-report-2026-10-31`
